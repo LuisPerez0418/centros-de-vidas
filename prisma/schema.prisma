@@ -1,0 +1,327 @@
+// ============================================================================
+// SISTEMA DE GESTIÓN PARA CENTROS DE VIDA (COLOMBIA) - SAAS MULTI-TENANT
+// Fase 1: Diseño de Esquema Relacional (PostgreSQL + Prisma ORM)
+// ============================================================================
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================================
+// ENUMS DEL DOMINIO
+// ============================================================================
+
+enum EstadoSuscripcion {
+  ACTIVA
+  SUSPENDIDA
+  PRUEBA
+  CANCELADA
+}
+
+enum RolUsuario {
+  SUPER_ADMIN       // Administrador de plataforma o del tenant principal
+  ADMIN_CENTRO      // Coordinador / Director del Centro de Vida
+  PROFESIONAL       // Médico, Psicólogo, Nutricionista, Trabajador Social, etc.
+  AUXILIAR          // Personal de apoyo / lectura restringida
+}
+
+enum TipoDocumento {
+  CC  // Cédula de Ciudadanía
+  CE  // Cédula de Extranjería
+  PA  // Pasaporte
+  PEP // Permiso Especial de Permanencia
+  PPT // Permiso por Protección Temporal
+}
+
+enum EstadoAdultoMayor {
+  ACTIVO
+  INACTIVO
+  RETIRADO
+  FALLECIDO
+}
+
+enum EstadoPeriodo {
+  ABIERTO
+  CERRADO
+}
+
+enum EstadoValoracion {
+  BORRADOR
+  FINALIZADA
+}
+
+// ============================================================================
+// 1. ENTIDAD RAÍZ (TENANT): CENTRO DE VIDA
+// ============================================================================
+// Representa cada institución o sede suscrita al SaaS.
+// Todas las demás entidades dependen obligatoriamente de `centro_vida_id`.
+model CentroVida {
+  id                 String            @id @default(uuid()) @db.Uuid
+  nombre             String            @db.VarChar(150)
+  nit                String            @unique @db.VarChar(30)
+  municipio          String?           @db.VarChar(100)
+  departamento       String?           @db.VarChar(100)
+  direccion          String?           @db.VarChar(200)
+  telefono           String?           @db.VarChar(30)
+  email_contacto     String?           @db.VarChar(150)
+  estado_suscripcion EstadoSuscripcion @default(ACTIVA)
+  activo             Boolean           @default(true)
+  created_at         DateTime          @default(now())
+  updated_at         DateTime          @updatedAt
+
+  // Relaciones inversas (Aislamiento Multi-tenant)
+  usuarios           Usuario[]
+  adultos_mayores    AdultoMayor[]
+  areas_atencion     AreaAtencion[]
+  periodos_mensuales PeriodoMensual[]
+  planes_atencion    PlanAtencion[]
+  valoraciones       Valoracion[]
+  audit_logs         AuditLog[]
+
+  @@map("centros_vida")
+}
+
+// ============================================================================
+// 2. USUARIOS (ADMINISTRADORES Y PROFESIONALES)
+// ============================================================================
+// Incluye credenciales (hash) y relación con las áreas de atención que atiende.
+// El email es único por Centro de Vida (o global según política SaaS; aquí
+// usamos restricción compuesta `[centro_vida_id, email]` y `[centro_vida_id, documento]`).
+model Usuario {
+  id                 String         @id @default(uuid()) @db.Uuid
+  centro_vida_id     String         @db.Uuid
+  nombre_completo    String         @db.VarChar(150)
+  email              String         @db.VarChar(150)
+  password_hash      String         @db.VarChar(255) // Nunca exponer en respuestas JSON
+  documento          String         @db.VarChar(30)
+  tarjeta_profesional String?       @db.VarChar(50)
+  rol                RolUsuario     @default(PROFESIONAL)
+  activo             Boolean        @default(true)
+  ultimo_acceso      DateTime?
+  created_at         DateTime       @default(now())
+  updated_at         DateTime       @updatedAt
+
+  // Relación Multi-tenant
+  centro_vida        CentroVida     @relation(fields: [centro_vida_id], references: [id], onDelete: Restrict)
+
+  // Áreas asignadas al profesional (Muchos a Muchos explícito o implícito;
+  // usamos relación muchos-a-muchos con AreaAtencion)
+  areas_asignadas    AreaAtencion[] @relation("UsuarioAreas")
+
+  // Valoraciones clínicas realizadas por este profesional
+  valoraciones       Valoracion[]
+
+  // Acciones registradas en auditoría
+  audit_logs         AuditLog[]
+
+  // Índices y restricciones de aislamiento Multi-tenant
+  @@unique([centro_vida_id, email], name: "uq_usuario_centro_email")
+  @@unique([centro_vida_id, documento], name: "uq_usuario_centro_documento")
+  @@index([centro_vida_id, rol])
+  @@map("usuarios")
+}
+
+// ============================================================================
+// 3. ADULTO MAYOR (BENEFICIARIOS DEL CENTRO DE VIDA)
+// ============================================================================
+// Datos demográficos básicos y estado dentro de la institución.
+model AdultoMayor {
+  id                      String            @id @default(uuid()) @db.Uuid
+  centro_vida_id          String            @db.Uuid
+  tipo_documento          TipoDocumento     @default(CC)
+  numero_documento        String            @db.VarChar(30)
+  nombres                 String            @db.VarChar(100)
+  apellidos               String            @db.VarChar(100)
+  fecha_nacimiento        DateTime          @db.Date
+  sexo                    String?           @db.VarChar(20)
+  eps                     String?           @db.VarChar(100)
+  grupo_sanguineo         String?           @db.VarChar(10)
+  direccion               String?           @db.VarChar(200)
+  telefono_contacto       String?           @db.VarChar(30)
+  acudiente_nombre        String?           @db.VarChar(150)
+  acudiente_telefono      String?           @db.VarChar(30)
+  acudiente_parentesco    String?           @db.VarChar(50)
+  estado                  EstadoAdultoMayor @default(ACTIVO)
+  fecha_ingreso           DateTime          @default(now()) @db.Date
+  observaciones_generales String?           @db.Text
+  created_at              DateTime          @default(now())
+  updated_at              DateTime          @updatedAt
+
+  // Relación Multi-tenant
+  centro_vida             CentroVida        @relation(fields: [centro_vida_id], references: [id], onDelete: Restrict)
+
+  // Relaciones operativas
+  planes_atencion         PlanAtencion[]
+  valoraciones            Valoracion[]
+
+  // Un adulto mayor no puede duplicar su documento dentro del mismo Centro de Vida
+  @@unique([centro_vida_id, tipo_documento, numero_documento], name: "uq_adulto_centro_documento")
+  @@index([centro_vida_id, estado])
+  @@index([centro_vida_id, apellidos, nombres])
+  @@map("adultos_mayores")
+}
+
+// ============================================================================
+// 4. ÁREA DE ATENCIÓN (CATÁLOGO DE SERVICIOS CONFIGURABLES POR CENTRO)
+// ============================================================================
+// Ej: Medicina General, Psicología, Nutrición, Gerontología, Trabajo Social.
+model AreaAtencion {
+  id                     String         @id @default(uuid()) @db.Uuid
+  centro_vida_id         String         @db.Uuid
+  nombre                 String         @db.VarChar(100)
+  codigo                 String?        @db.VarChar(30)
+  descripcion            String?        @db.Text
+  obligatoria_por_defecto Boolean       @default(true)
+  activa                 Boolean        @default(true)
+  created_at             DateTime       @default(now())
+  updated_at             DateTime       @updatedAt
+
+  // Relación Multi-tenant
+  centro_vida            CentroVida     @relation(fields: [centro_vida_id], references: [id], onDelete: Restrict)
+
+  // Profesionales asociados al área
+  profesionales          Usuario[]      @relation("UsuarioAreas")
+
+  // Planes y valoraciones asociados a esta área
+  planes_atencion        PlanAtencion[]
+  valoraciones           Valoracion[]
+
+  // Evita duplicar nombres de área dentro del mismo Centro de Vida
+  @@unique([centro_vida_id, nombre], name: "uq_area_centro_nombre")
+  @@index([centro_vida_id, activa])
+  @@map("areas_atencion")
+}
+
+// ============================================================================
+// 5. PERIODO MENSUAL (CONTROL DEL CICLO OPERATIVO)
+// ============================================================================
+// Controla la apertura y cierre de planeación y valoraciones por mes (ej. "2026-11").
+model PeriodoMensual {
+  id              String         @id @default(uuid()) @db.Uuid
+  centro_vida_id  String         @db.Uuid
+  anio_mes        String         @db.VarChar(7) // Formato estricto "YYYY-MM", ej: "2026-11"
+  nombre          String?        @db.VarChar(100) // Ej: "Noviembre 2026"
+  estado          EstadoPeriodo  @default(ABIERTO)
+  fecha_apertura  DateTime       @default(now())
+  fecha_cierre    DateTime?
+  created_at      DateTime       @default(now())
+  updated_at      DateTime       @updatedAt
+
+  // Relación Multi-tenant
+  centro_vida     CentroVida     @relation(fields: [centro_vida_id], references: [id], onDelete: Restrict)
+
+  // Planes de atención y valoraciones ejecutadas en este periodo
+  planes_atencion PlanAtencion[]
+  valoraciones    Valoracion[]
+
+  // Solo puede existir un periodo "YYYY-MM" por Centro de Vida
+  @@unique([centro_vida_id, anio_mes], name: "uq_periodo_centro_aniomes")
+  @@index([centro_vida_id, estado])
+  @@map("periodos_mensuales")
+}
+
+// ============================================================================
+// 6. PLAN DE ATENCIÓN (MATRIZ DE OBLIGATORIEDAD MENSUAL)
+// ============================================================================
+// Tabla intermedia que define qué Áreas de Atención son requeridas/obligatorias
+// para qué Adulto Mayor en un Periodo Mensual específico.
+model PlanAtencion {
+  id                 String         @id @default(uuid()) @db.Uuid
+  centro_vida_id     String         @db.Uuid
+  adulto_mayor_id    String         @db.Uuid
+  area_atencion_id   String         @db.Uuid
+  periodo_mensual_id String         @db.Uuid
+  es_obligatoria     Boolean        @default(true)
+  completada         Boolean        @default(false) // Facilita consultas rápidas de cumplimiento
+  observacion        String?        @db.VarChar(255)
+  created_at         DateTime       @default(now())
+  updated_at         DateTime       @updatedAt
+
+  // Relación Multi-tenant y claves foráneas
+  centro_vida        CentroVida     @relation(fields: [centro_vida_id], references: [id], onDelete: Restrict)
+  adulto_mayor       AdultoMayor    @relation(fields: [adulto_mayor_id], references: [id], onDelete: Restrict)
+  area_atencion      AreaAtencion   @relation(fields: [area_atencion_id], references: [id], onDelete: Restrict)
+  periodo_mensual    PeriodoMensual @relation(fields: [periodo_mensual_id], references: [id], onDelete: Restrict)
+
+  // Relación 1:1 opcional con la Valoración que da cumplimiento a este ítem del plan
+  valoracion         Valoracion?
+
+  // Evita duplicar la misma área para el mismo adulto mayor en el mismo periodo y centro
+  @@unique([centro_vida_id, adulto_mayor_id, area_atencion_id, periodo_mensual_id], name: "uq_plan_adulto_area_periodo")
+  @@index([centro_vida_id, periodo_mensual_id, completada])
+  @@index([centro_vida_id, adulto_mayor_id, periodo_mensual_id])
+  @@map("planes_atencion")
+}
+
+// ============================================================================
+// 7. VALORACIÓN (REGISTRO CLÍNICO / ATENCIÓN PROFESIONAL)
+// ============================================================================
+// Relaciona al AdultoMayor, Usuario (profesional), AreaAtencion y PeriodoMensual.
+// Utiliza `Json` (mapeado a JSONB en PostgreSQL) para formularios dinámicos por especialidad.
+model Valoracion {
+  id                 String           @id @default(uuid()) @db.Uuid
+  centro_vida_id     String           @db.Uuid
+  adulto_mayor_id    String           @db.Uuid
+  profesional_id     String           @db.Uuid
+  area_atencion_id   String           @db.Uuid
+  periodo_mensual_id String           @db.Uuid
+  plan_atencion_id   String?          @unique @db.Uuid // Vinculación directa opcional con la meta del PlanAtencion
+
+  // Datos clínicos flexibles por especialidad (signos vitales, escalas geriátricas, Barthel, Mini-Mental, etc.)
+  datos_clinicos     Json             @db.JsonB
+  diagnostico        String?          @db.Text
+  recomendaciones    String?          @db.Text
+  estado             EstadoValoracion @default(BORRADOR)
+  fecha_atencion     DateTime         @default(now())
+  fecha_finalizacion DateTime?
+  created_at         DateTime         @default(now())
+  updated_at         DateTime         @updatedAt
+
+  // Relaciones Multi-tenant y de dominio
+  centro_vida        CentroVida       @relation(fields: [centro_vida_id], references: [id], onDelete: Restrict)
+  adulto_mayor       AdultoMayor      @relation(fields: [adulto_mayor_id], references: [id], onDelete: Restrict)
+  profesional        Usuario          @relation(fields: [profesional_id], references: [id], onDelete: Restrict)
+  area_atencion      AreaAtencion     @relation(fields: [area_atencion_id], references: [id], onDelete: Restrict)
+  periodo_mensual    PeriodoMensual   @relation(fields: [periodo_mensual_id], references: [id], onDelete: Restrict)
+  plan_atencion      PlanAtencion?    @relation(fields: [plan_atencion_id], references: [id], onDelete: SetNull)
+
+  // Índices compuestos centrados en `centro_vida_id` para consultas de alto rendimiento
+  @@unique([centro_vida_id, adulto_mayor_id, area_atencion_id, periodo_mensual_id], name: "uq_valoracion_adulto_area_periodo")
+  @@index([centro_vida_id, periodo_mensual_id, estado])
+  @@index([centro_vida_id, profesional_id, periodo_mensual_id])
+  @@index([centro_vida_id, adulto_mayor_id])
+  @@map("valoraciones")
+}
+
+// ============================================================================
+// 8. AUDIT LOG (HISTORIAL INMUTABLE DE ACCIONES CRÍTICAS)
+// ============================================================================
+// Registra eventos sensibles (cierres de periodo, finalización de historias clínicas,
+// cambios de estado, accesos o modificaciones críticas) con trazabilidad por tenant.
+model AuditLog {
+  id               String     @id @default(uuid()) @db.Uuid
+  centro_vida_id   String     @db.Uuid
+  usuario_id       String?    @db.Uuid // Opcional por si la acción la dispara un proceso del sistema
+  accion           String     @db.VarChar(100) // Ej: "FINALIZAR_VALORACION", "CERRAR_PERIODO", "CREAR_USUARIO"
+  entidad_afectada String     @db.VarChar(80)  // Ej: "Valoracion", "PeriodoMensual", "AdultoMayor"
+  entidad_id       String     @db.VarChar(64)  // UUID del registro afectado
+  datos_anteriores Json?      @db.JsonB        // Snapshot previo (opcional)
+  datos_nuevos     Json?      @db.JsonB        // Snapshot nuevo o metadatos del cambio
+  ip_origen        String?    @db.VarChar(45)
+  user_agent       String?    @db.VarChar(255)
+  created_at       DateTime   @default(now())  // Sin `updated_at` por ser inmutable (append-only)
+
+  // Relaciones
+  centro_vida      CentroVida @relation(fields: [centro_vida_id], references: [id], onDelete: Restrict)
+  usuario          Usuario?   @relation(fields: [usuario_id], references: [id], onDelete: SetNull)
+
+  @@index([centro_vida_id, created_at(sort: Desc)])
+  @@index([centro_vida_id, entidad_afectada, entidad_id])
+  @@index([centro_vida_id, usuario_id])
+  @@map("audit_logs")
+}
