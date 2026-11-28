@@ -9,9 +9,14 @@ const PORT = Number(process.env.PORT) || 4000;
 
 async function bootstrap(): Promise<void> {
   try {
-    // Verificar conexión activa con PostgreSQL antes de aceptar tráfico HTTP
-    await prisma.$connect();
-    console.log('✅ Conexión establecida con PostgreSQL (Prisma ORM)');
+    // Intentar verificar conexión activa con PostgreSQL
+    try {
+      await prisma.$connect();
+      console.log('✅ Conexión establecida con PostgreSQL (Prisma ORM)');
+    } catch (dbError) {
+      console.warn('⚠️ No se pudo conectar a PostgreSQL en este momento:', (dbError as Error).message);
+      console.warn('⚠️ El servidor HTTP iniciará para responder peticiones de salud y desarrollo.');
+    }
 
     const server = app.listen(PORT, () => {
       console.log(`🚀 Servidor ejecutándose en http://localhost:${PORT}`);
